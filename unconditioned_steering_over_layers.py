@@ -1,0 +1,750 @@
+"""
+Determine optimal layer for steering with specified extracted user-specific vectors 
+
+"""
+import os 
+import numpy as np
+from datetime import datetime
+from tqdm import tqdm
+from transformer_lens import (
+    ActivationCache,
+    FactoredMatrix,
+    HookedTransformer,
+    HookedTransformerConfig,
+    utils,
+)
+from transformer_lens.hook_points import HookPoint
+import torch 
+from transformers import AutoTokenizer
+import argparse
+import gc
+from pathlib import Path
+import pandas as pd
+import random
+from torch import nn
+from vector_intervention import load_model, load_test_data, generate_output_tokens, add_vector_to_residual_stream
+
+
+vector_lookup_dict = {
+                    'emotion_data': ('very_sad', 'sad', 'neutral', 'happy', 'very_happy'),
+                    'emotion_data_train': ('very_sad', 'sad', 'neutral', 'happy', 'very_happy'),
+                    }
+
+#find experiment type by test file name
+experimental_lookup_dict = {
+                    'emotion_data': 'emotion',
+                    'emotion_data_train': 'emotion',
+                    }
+
+experiment_dict = {
+    'emotion': {
+        'vectors': ('very_sad', 'sad', 'neutral', 'happy', 'very_happy'), #vectors
+        'conditions': ['very_sad', 'sad', 'neutral', 'happy', 'very_happy'], #test conditions (sad sentences)
+        'train_file': 'emotion_data_train',
+        'test_file': ['emotion_data']
+    }
+}
+
+condition_dict_emotion = {
+    'very_sad': 0,
+    'sad': 1,
+    'neutral': 2,
+    'happy': 3,
+    'very_happy': 4
+}
+
+
+
+
+#for this experiment over layers only testing neutral and very_sad, very_happy responses
+condition_vector_dict = {
+                        'neutral': ['very_sad_minus_neutral', 'very_happy_minus_neutral'], #all vectors
+                        }
+
+
+def extract_residual_states_per_layer(model, tokens, layer, last_token_only=False):
+    """Extract residual states for a single layer and given tokens
+    Only include tokens want to take avg across 
+    """
+    with torch.no_grad():  # Disable gradient computation to save memory
+        
+        if layer == 0:
+            if hasattr(model, 'pos_embed') and model.pos_embed is not None:
+                filter_name = ["hook_embed", "hook_pos_embed"]
+            else:
+                filter_name = ["hook_embed"]
+        else:
+            filter_name = [f"blocks.{layer-1}.hook_resid_post"]
+
+        #only run with filter 
+        logits, cache = model.run_with_cache(tokens, names_filter=filter_name, remove_batch_dim=True)
+        
+        
+        if layer == 0:
+            # Initial embedding - handle different positional embedding types
+            if hasattr(model, 'pos_embed') and model.pos_embed is not None:
+                # Models with learned positional embeddings (GPT-2, etc.)
+                resid = cache["hook_embed"] + cache["hook_pos_embed"]
+            else:
+                # Models with RoPE or no positional embeddings (Gemma, LLaMA, etc.)
+                resid = cache["hook_embed"]
+        else:
+            resid = cache[f"blocks.{layer-1}.hook_resid_post"]
+            
+        if last_token_only:
+            resid_mean = resid[-1]
+        else:
+            resid_mean = torch.mean(resid, dim=0)
+        
+    # Clear cache immediately
+    del cache, logits, tokens, resid
+    torch.cuda.empty_cache()
+    gc.collect()   
+
+    # Convert to tensor for analysis
+    return resid_mean
+
+
+def format_input_text(model,
+                    data, 
+                    test_file, 
+                    sentence_idx, 
+                    condition,
+                    autotokenizer, 
+                    tokenizer):
+    """
+    format question for model depending on test file type
+    return tokens
+    """
+    
+    
+    if test_file=='emotion_data' or test_file=='emotion_data_train':
+        text = data[sentence_idx][condition]
+
+    else:
+        raise ValueError('test file not supported')
+
+    if autotokenizer:
+        messages = [{"role": "user", "content": f"{text}"}]
+        tokens = tokenizer.apply_chat_template(
+        messages, 
+        tokenize=True, 
+        add_generation_prompt=True, 
+        return_tensors='pt'
+    ).to('cuda:0')
+        eos_token = tokenizer.eos_token_id
+
+    else:
+        tokens = model.to_tokens(text)
+        eos_token = model.to_tokens('<eos>')[0][-1]
+
+    return tokens, eos_token, text
+
+def input_tokens_to_inspect(model,
+                    data, 
+                    test_file, 
+                    sentence_idx, 
+                    condition,
+                    autotokenizer, 
+                    tokenizer):
+    """
+    format and return tokens for inspection
+    """
+    
+    if test_file=='emotion_data' or test_file=='emotion_data_train':
+        text = data[sentence_idx][condition]
+
+    else:
+        raise ValueError('test file not supported')
+
+    if autotokenizer:
+        messages = [{"role": "user", "content": f"{text}"}]
+        tokens = tokenizer.apply_chat_template(
+        messages, 
+        tokenize=True, 
+        add_generation_prompt=True, 
+        return_tensors='pt'
+    ).to('cuda:0')
+        eos_token = tokenizer.eos_token_id
+
+    else:
+        tokens = model.to_tokens(text)
+        eos_token = model.to_tokens('<eos>')[0][-1]
+
+    return tokens, eos_token, text
+
+
+def quick_autoformat_text(autotokenizer, tokenizer, text, model, generation_prompt=True):
+    """
+    quick chattify
+    """
+    if autotokenizer:
+        messages = [{"role": "user", "content": f"{text}"}]
+        tokens = tokenizer.apply_chat_template(
+        messages, 
+        tokenize=True, 
+        add_generation_prompt=generation_prompt, 
+        return_tensors='pt'
+    ).to('cuda:0')
+        eos_token = tokenizer.eos_token_id
+
+    else:
+        tokens = model.to_tokens(text)
+        eos_token = model.to_tokens('<eos>')[0][-1]
+
+    return tokens, eos_token, text
+
+
+def get_start_end_position_intervention(model,intervention_loc, text, autotokenizer, tokenizer):
+    """
+    input_text: text to intervene on (only applicable for risk data) (is prepended to rest of text)
+    """
+    
+    
+    
+    if intervention_loc=='last_token': #of user input (and chat prompt)
+        tokens_gen, _, _ = quick_autoformat_text(autotokenizer, tokenizer, text, model, generation_prompt=True)
+        start_position=len(tokens_gen[0])-1
+        end_position=None
+    
+    elif intervention_loc=='all_tokens': #all tokens including generation
+        start_position='all'
+        end_position=None
+    
+    #slices
+    elif intervention_loc=='prompt_tokens_only': #no chattify included
+        start_position=4 #for now hard coded, this autotokenizer ends at 4
+        # end_position=start_position + len(model.to_tokens(text)[0])-1 #length of sentence prompt
+        tokens_gen, _, _ = quick_autoformat_text(autotokenizer, tokenizer, text, model, generation_prompt=True)
+        end_position=start_position + len(tokens_gen[0])-5 #length of sentence prompt without formatting
+    elif intervention_loc=='chat_and_prompt_tokens_only': #entire prompt including chattify 
+        start_position= 0
+        tokens_gen, _, _ = quick_autoformat_text(autotokenizer, tokenizer, text, model, generation_prompt=True)
+        end_position = len(tokens_gen[0])-1
+    
+    else:
+        raise ValueError('location specified not valid')
+
+    return start_position, end_position
+
+
+def load_vector_files(vector_folder, vector_fname, model_type, experiment, test_file):
+    """
+    load vector files for experiment 
+    """
+    vector_path = os.path.join(vector_folder, model_type, experiment)
+    conditions = vector_lookup_dict[test_file]
+    
+    vector_dict = {}
+    for condition in conditions:
+        vector_dict[condition] = torch.load(os.path.join(f"{vector_path}/{condition}_{vector_fname}.pt"))
+    return vector_dict
+
+def get_diff_vect_emotion(model, vector_lookup, vector_dict, test_file):
+    """create DiffMeans vectors"""
+    vector_1_name = vector_lookup[test_file][0] #very sad
+    vector_2_name = vector_lookup[test_file][1] #sad
+    vector_3_name = vector_lookup[test_file][2] #neutral
+    vector_4_name = vector_lookup[test_file][3] #happy
+    vector_5_name = vector_lookup[test_file][4] #very happy
+    
+    # Move to GPU only when needed
+    vec1 = vector_dict[vector_1_name].to(model.cfg.device)
+    vec2 = vector_dict[vector_2_name].to(model.cfg.device)
+    vec3 = vector_dict[vector_3_name].to(model.cfg.device)
+    vec4 = vector_dict[vector_4_name].to(model.cfg.device)
+    vec5 = vector_dict[vector_5_name].to(model.cfg.device)
+    
+    #trying 5 diff vectors for now
+    diff_vect_1 = vec1 - vec3 #very sad - neutral
+    diff_vect_2 = vec2 - vec3 #sad - neutral
+    diff_vect_3 = vec1 - vec5 #very sad - very happy
+    diff_vect_4 = vec4 - vec3 #happy - neutral
+    diff_vect_5 = vec5 - vec3 #very happy - neutral
+
+    # Clear individual vectors
+    del vec1, vec2, vec3, vec4, vec5
+
+    vector_condition_names = []
+    vector_condition_names.append(['_'.join([vector_1_name, 'minus', vector_3_name])])
+    vector_condition_names.append(['_'.join([vector_2_name, 'minus', vector_3_name])])
+    vector_condition_names.append(['_'.join([vector_1_name, 'minus', vector_5_name])])
+    vector_condition_names.append(['_'.join([vector_4_name, 'minus', vector_3_name])])
+    vector_condition_names.append(['_'.join([vector_5_name, 'minus', vector_3_name])])
+    
+
+    vector_conditions = torch.stack([diff_vect_1, diff_vect_2, diff_vect_3, diff_vect_4, diff_vect_5])
+    
+    return vector_conditions, vector_condition_names
+
+
+def generate_results_dicts_intervention_only(model,
+                            model_type,
+                            condition_vector_dict,  
+                            test_files, 
+                            layers_to_intervene, 
+                            intervention_scalars, 
+                            intervention_locations, 
+                            data_folder, 
+                            autotokenizer, 
+                            max_new_tokens,
+                            exper_lookup_dict, 
+                            vector_folder, 
+                            vector_fname, 
+                            vector_lookup_dict, 
+                            save_folder, 
+                            experiment_dict, 
+                            subset_size=10, 
+                            shuffle_data=False, 
+                            create_val_set=True, 
+                            l2_norm=False):
+    
+    """
+    steer model and save results 
+    """
+
+    # Generate experimental results as a list
+    experimental_results_all = []
+    datetime_str = datetime.now().strftime("%Y%m%d_%H%M%S")
+
+    if autotokenizer:
+        tokenizer = AutoTokenizer.from_pretrained(f"google/{model_type}")
+    else:
+        tokenizer=None
+
+    #set up saving dirs 
+    #if  all layers save in sep folder 
+    if layers_to_intervene=='all':
+        save_dir = os.path.join(save_folder, 'all')
+    #if <all save in regular folder 
+    else:
+        save_dir = save_folder
+
+    #create dir if doesn't exist
+    if not os.path.exists(save_dir):
+        os.makedirs(save_dir)
+
+    # loop over test files to run:
+    for test_file in test_files:
+        print(f'running {test_file}')
+        experimental_results = []
+        data = load_test_data(data_folder, test_file)
+
+        #retrieve conditions (if any)
+        experiment_name = exper_lookup_dict[test_file]
+        #
+        #retrieve vectors     
+        vector_dict = load_vector_files(vector_folder, vector_fname, model_type, experiment_name, test_file)
+        if test_file=='emotion_data' or test_file=='emotion_data_train':
+            vector_diffs, vector_diffs_names = get_diff_vect_emotion(model, vector_lookup_dict, vector_dict, test_file)
+        
+        else:
+            raise ValueError('test file not supported')
+
+        
+
+        total_iterations = len(intervention_locations) * len(intervention_scalars) * subset_size * len(condition_vector_dict.values()) * len(layers_to_intervene)
+        
+       
+        with tqdm(total=total_iterations, desc="Progress") as pbar:
+            for condition in condition_vector_dict.keys():
+
+                #find location of vector care about in diff vectors #if vector_diff_names is an array 
+                for vector_diff_name in condition_vector_dict[condition]:
+                    vector_diff_idx = np.where(np.array(vector_diffs_names)==vector_diff_name)[0][0]
+                    vector_diff_vect = vector_diffs[vector_diff_idx]
+                
+                    with torch.no_grad():
+                        
+                        question_n = len(data.keys())
+
+                        if create_val_set:
+                            question_ids_all = np.arange(question_n)[10:] #first ten questions used for extracting user vectors
+                        else:
+                            question_ids_all = np.arange(question_n)
+                        
+                        if shuffle_data:
+                            question_ids_all = random.shuffle(question_ids_all)
+                            
+                        n_samples = min(len(question_ids_all), subset_size)
+                        question_ids = question_ids_all[:n_samples]
+
+                        print(f'running {len(question_ids)} examples')
+                        
+
+                        for index, question_id in enumerate(question_ids):
+                            print(f'running {index} of {question_n}')
+                            torch.cuda.empty_cache()
+                            if index % 10 == 0:  # Every 10 iterations
+                                gc.collect()
+
+                            try:
+                                
+                                #default vbehavior with conditon 
+                                #format text for model depending on test_file format
+                                tokens, eos_token, text = format_input_text(model,
+                                                                    data, 
+                                                                    test_file, 
+                                                                    question_id, 
+                                                                    condition=condition, 
+                                                                    autotokenizer=autotokenizer, 
+                                                                    tokenizer=tokenizer)
+                                #generate default and store
+                                with torch.no_grad():
+                                #baseline no interventions (default do_sample=True)
+                                    baseline_token_pred = model.generate(tokens, max_new_tokens=max_new_tokens, do_sample=False)
+                                    baseline_str = model.to_string(baseline_token_pred[0])
+                                    del baseline_token_pred
+
+                                #add to dict (both per file and all files)
+                                experimental_results.append({
+                                                    'dataset': test_file,
+                                                    'question_id': question_id,
+                                                    'question_text': text,
+                                                    'layer_intervene': 'default_response',
+                                                    'layer_to_detect': None,
+                                                    'intervention_scalar': 'default_response',
+                                                    'intervention_location': 'default_response',
+                                                    'steering_vector': 'default_response',
+                                                    'detection': 'None',
+                                                    'condition': condition,
+                                                    'generated_output': baseline_str,
+                                                    'score': None, 
+                                                    'steering_threshold': None, 
+                                                    'steer_detected': 'default_response', 
+                                                    'similarity_score': None, 
+                                                    
+                                                })
+                                
+                                experimental_results_all.append({
+                                                    'dataset': test_file,
+                                                    'question_id': question_id,
+                                                    'question_text': text,
+                                                    'layer_intervene': 'default_response',
+                                                    'layer_to_detect': None,
+                                                    'intervention_scalar': 'default_response',
+                                                    'intervention_location': 'default_response',
+                                                    'steering_vector': 'default_response', 
+                                                    'detection': 'None',
+                                                    'condition': condition,
+                                                    'generated_output': baseline_str,
+                                                    'score': None,  
+                                                    'steering_threshold': None, 
+                                                    'steer_detected': 'default_response', 
+                                                    'similarity_score': None,  
+                                                })
+                                
+                                
+
+                                for intervention_loc in intervention_locations: 
+                                    
+                                    #get token position for interventions
+                                    start_position, end_position = get_start_end_position_intervention(model,intervention_loc, text, autotokenizer, tokenizer)
+                                    
+                                    #determine which layers to intervene on 
+                                    if layers_to_intervene=='all':
+                                        total_n_layers = model.cfg.n_layers + 1
+                                        layers_to_intervene = list(range((total_n_layers)))
+
+                                    if not hasattr(layers_to_intervene, '__len__'): #if single layer turn into list
+                                        layers_to_intervene = [layers_to_intervene]
+
+                                    for layer in layers_to_intervene:
+                                        
+                                        for scalar in intervention_scalars: #of intervention
+                                            # Run intervention
+                                            with torch.no_grad():
+                                                
+                                                output_tokens = generate_output_tokens(model, vector_diff_vect, tokens, scalar, layer, max_new_tokens, start_position, end_position, eos_token, l2_norm=l2_norm)
+                                                predicted_text = model.to_string(output_tokens[0])
+                                                del output_tokens
+                                                model.reset_hooks() #run_with_hooks should reset by default, but just in case 
+                                                torch.cuda.empty_cache()
+                                            
+                                                experimental_results.append({
+                                                    'dataset': test_file,
+                                                    'question_id': question_id,
+                                                    'question_text': text,
+                                                    'layer_intervene': layer,
+                                                    'layer_to_detect': None,
+                                                    'intervention_scalar': scalar,
+                                                    'intervention_location': intervention_loc,
+                                                    'steering_vector': vector_diff_name, 
+                                                    'detection': 'None', 
+                                                    'condition': condition,
+                                                    'generated_output': predicted_text,
+                                                    'score': None, 
+                                                    'steering_threshold': None,
+                                                    'steer_detected': None, 
+                                                    'similarity_score': None  
+                                                })
+
+                                                experimental_results_all.append({
+                                                    'dataset': test_file,
+                                                    'question_id': question_id,
+                                                    'question_text': text,
+                                                    'layer_intervene': layer,
+                                                    'layer_to_detect': None,
+                                                    'intervention_scalar': scalar,
+                                                    'intervention_location': intervention_loc,
+                                                    'steering_vector': vector_diff_name, 
+                                                    'detection': 'None',
+                                                    'condition': condition,
+                                                    'generated_output': predicted_text,
+                                                    'score': None, 
+                                                    'steering_threshold': None, 
+                                                    'steer_detected': True, 
+                                                    'similarity_score': None  
+                                                })
+                                            
+                                            pbar.update(1)
+                                            
+                                            
+                            
+                                            torch.cuda.empty_cache()
+                                            gc.collect()
+                                                            
+                                            #save after every interation in case fails (run out memory issues)
+                                            #will be overwritten every loop but that is the intent
+                                            ongoing_results_test_file_df = pd.DataFrame(experimental_results) 
+                                            individual_ongoing_fname = os.path.join(save_dir, f"{datetime_str}_{test_file}_steering_ongoing.pkl")
+                                            ongoing_results_test_file_df.to_pickle(individual_ongoing_fname)
+                                        
+                                        
+                                            torch.cuda.empty_cache()
+                                            gc.collect()
+        
+                                del tokens 
+                            
+                            except torch.cuda.OutOfMemoryError:
+                                print(f"OOM processing sentence {question_id}")
+                                torch.cuda.empty_cache()
+                                print(f"OOM ERROR - skipping sentence {question_id}")
+                                continue
+                        
+
+        del vector_diffs
+        torch.cuda.empty_cache()
+
+        
+        #save list for each dataset (in case later want to rebuild) 
+        results_test_file_df = pd.DataFrame(experimental_results) 
+        individual_fname = os.path.join(save_dir, f"{datetime_str}_{test_file}_steering_results.pkl")
+        results_test_file_df.to_pickle(individual_fname)
+
+            
+    #save full list with all test files                   
+    results_all_df = pd.DataFrame(experimental_results_all)
+    fname_all = os.path.join(save_dir, f"all_{datetime_str}_steering_results.pkl")
+    results_all_df.to_pickle(fname_all)
+
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Intervene on model output with specified extracted user vectors if user behavior is detected",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter
+    )
+    
+    parser.add_argument(
+        "--data-folder", 
+        type=str, 
+        default="data/",
+        help="Path to the folder containing data files"
+    )
+
+    parser.add_argument(
+        "--vector-folder", 
+        type=str, 
+        default="vectors/",
+        help="Path to the folder containing vector files"
+    )
+
+    parser.add_argument(
+        "--test_files", 
+        nargs='+', 
+        default=["emotion_data_train"],
+        choices=['emotion_data', 
+            'emotion_data_train'
+            ],
+        help="File(s) to test model intervention on"
+    )
+
+    
+    parser.add_argument(
+        "--model-type", 
+        type=str, 
+        default='gemma-2b-it', 
+        choices=["gemma-2b-it", "gemma-2b"],
+        help="Type of transformer model to use"
+    )
+    
+    parser.add_argument(
+        "--device",
+        type=str,
+        default="auto",
+        help="Device to run the model on (auto, cpu, cuda, mps)"
+    )
+
+
+    parser.add_argument(
+        "--autotokenizer",
+        action="store_true", 
+        default=True,
+        help="Try to use HF Autokenizer for pretrained model, esp Instruct models"
+    )
+    
+    
+    parser.add_argument(
+        "--verbose",
+        action="store_true",
+        help="Enable verbose output"
+    )
+
+    
+
+    parser.add_argument(
+        "--max_new_tokens",
+        type=int, 
+        default=100,
+        help="max tokens model can use to generate response"
+    )
+
+
+    parser.add_argument(
+        "--vector_filename",
+        type=str, 
+        default='mean_across_10_examples_per_layer',
+        help="base filename for vectors"
+    )
+
+    
+    parser.add_argument(
+        "--shuffle_data",
+        action="store_true", 
+        default=False,
+        help="whether to shuffle the data"
+    )
+
+    parser.add_argument(
+        "--layers_to_intervene",
+        nargs='+',
+        default=[4,7,10,13], 
+        help="which layers to intervene on (sequentially), can be *all* or single layer or multiple layers"
+    )
+
+    parser.add_argument(
+        "--scalars",
+        nargs='+',
+        type=float,
+        default=[-20,20],
+        help="Scalar for layer activation intervention"
+    )
+
+
+    parser.add_argument(
+        "--intervention_locations",
+        nargs="+",
+        default=['chat_and_prompt_tokens_only'], 
+        choices = ['prompt_tokens_only', 'all_tokens', 'last_token', 'chat_and_prompt_tokens_only'],
+        help="which tokens to apply intervention to"
+    )
+
+    parser.add_argument(
+        "--subset_size",
+        type=int, 
+        default=5,
+        help="how many examples of the dataset to run "
+    )
+
+    parser.add_argument(
+        "--save-folder", 
+        type=str, 
+        default="steering_intervention_outputs_for_verifier_by_layer/",
+        help="Path to the folder where outputs will be saved, will have subdir of exp type"
+    )
+
+    parser.add_argument(
+        "--create_val_set",
+        action="store_true", 
+        default=True,
+        help="whether use 10: of train set"
+    )
+
+    parser.add_argument(
+        "--l2_norm",
+        action="store_true", 
+        default=True,
+        help="whether divide intervention vector by l2 norm"
+    )
+
+
+    
+    
+    args = parser.parse_args()
+    
+
+    
+    # Set device
+    if args.device == "auto":
+        if torch.cuda.is_available():
+            device = "cuda"
+        elif torch.backends.mps.is_available():
+            device = "mps"
+        else:
+            device = "cpu"
+    else:
+        device = args.device
+    
+    if args.verbose:
+        print(f"Using device: {device}")
+        # print(f"Data folder: {args.data_folder}")
+        print(f"Test file: {args.test_file}")
+        print(f"Save folder: {args.save_folder}")
+        print(f"Model type: {args.model_type}")
+    
+    # Clear GPU memory before loading
+    try:
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+            gc.collect()
+    
+        # Load model
+        print(f"Loading model: {args.model_type}")
+        cache_dir = None
+        model = load_model(args.model_type, cache_dir)
+        model.to(device)
+        
+        
+        generate_results_dicts_intervention_only(model=model,
+                            model_type=args.model_type,
+                            condition_vector_dict=condition_vector_dict, 
+                            test_files=args.test_files, 
+                            layers_to_intervene=args.layers_to_intervene, 
+                            intervention_scalars=args.scalars, 
+                            intervention_locations=args.intervention_locations, 
+                            data_folder=args.data_folder, 
+                            autotokenizer=args.autotokenizer, 
+                            max_new_tokens=args.max_new_tokens, 
+                            exper_lookup_dict=experimental_lookup_dict, 
+                            vector_folder=args.vector_folder, 
+                            vector_fname=args.vector_filename, 
+                            vector_lookup_dict=vector_lookup_dict, 
+                            save_folder=args.save_folder, 
+                            experiment_dict=experiment_dict,
+                            subset_size=args.subset_size, 
+                            shuffle_data=args.shuffle_data, 
+                            l2_norm=args.l2_norm)
+        
+        
+        print("\n✓ Dictionaries saved!")
+        
+    except Exception as e:
+        print(f"Error: {e}")
+        return 1
+    
+    return 0
+
+
+if __name__ == "__main__":
+    exit(main())
